@@ -1,4 +1,4 @@
-from circuitcrash.domain.catalogo_missoes import gerar_missoes_do_dia, CATALOGO_DIARIO
+from circuitcrash.domain.catalogo_missoes import CATALOGO_DIARIO, gerar_missoes_do_dia
 
 
 def test_gerar_missoes_do_dia():
