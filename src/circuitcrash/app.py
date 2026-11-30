@@ -1,7 +1,8 @@
 import secrets
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -15,12 +16,13 @@ from starlette.templating import Jinja2Templates
 from circuitcrash.dados.config import url_do_banco
 from circuitcrash.dados.fabrica import criar_repositorio
 from circuitcrash.dados.repositorio import Repositorio
-from circuitcrash.domain import conta, economia, loja, tabuleiro
-from circuitcrash.domain.catalogo_missoes import TipoMissao
+from circuitcrash.domain import economia, tabuleiro
 from circuitcrash.domain.economia import LIMITE_DIARIO_FAGULHAS, RECOMPENSA_COLOCACAO
 from circuitcrash.domain.modelos import PRECOS, Jogador, Raridade, ResultadoPartida
 from circuitcrash.domain.progresso import (
     AtualizadorDeMissoes,
+)
+from circuitcrash.domain.progresso import (
     ResultadoPartida as ResultadoProgresso,
 )
 from circuitcrash.login import google
