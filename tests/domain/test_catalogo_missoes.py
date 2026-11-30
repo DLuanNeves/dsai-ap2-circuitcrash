@@ -1,16 +1,18 @@
-from circuitcrash.domain.catalogo_missoes import gerar_missoes_do_dia, CATALOGO_DIARIO, TipoMissao
+from circuitcrash.domain.catalogo_missoes import gerar_missoes_do_dia, CATALOGO_DIARIO
 
 
 def test_gerar_missoes_do_dia():
+    # O sorteio sempre deve retornar 3 missões diferentes
     missoes = gerar_missoes_do_dia("2026-11-26")
-    
-    # Deve gerar a mesma quantidade de missões que o catálogo tem
-    assert len(missoes) == len(CATALOGO_DIARIO)
-    
-    # A primeira missão do catálogo é "Jogue 3 partidas"
-    assert missoes[0].descricao == "Jogue 3 partidas hoje"
-    assert missoes[0].meta == 3
-    assert missoes[0].progresso_atual == 0
-    
-    # NOVO: Verifica se o tipo foi atribuído corretamente
-    assert missoes[0].tipo == TipoMissao.JOGAR_PARTIDAS
+    assert len(missoes) == 3
+
+    # O catálogo deve ter uma quantidade mínima de missões (expandimos para 17)
+    assert len(CATALOGO_DIARIO) >= 15
+
+    # Verifica se todas as missões geradas têm os campos preenchidos
+    for m in missoes:
+        assert m.descricao is not None
+        assert m.meta > 0
+        assert m.recompensa_fagulhas > 0
+        assert m.tipo is not None
+        assert m.progresso_atual == 0

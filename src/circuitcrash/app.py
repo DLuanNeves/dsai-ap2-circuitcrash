@@ -1,19 +1,7 @@
-"""Aplicação web do CircuitCrash.
-
-Starlette + Jinja2 + HTMX. O FastAPI é construído sobre o Starlette, então estas
-rotas podem migrar para ele sem reescrever as telas.
-"""
-
-from __future__ import annotations
-
-import contextlib
-import os
 import secrets
-import time
-from collections.abc import AsyncIterator
-from datetime import date
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -28,78 +16,57 @@ from circuitcrash.dados.config import url_do_banco
 from circuitcrash.dados.fabrica import criar_repositorio
 from circuitcrash.dados.repositorio import Repositorio
 from circuitcrash.domain import conta, economia, loja, tabuleiro
+from circuitcrash.domain.catalogo_missoes import TipoMissao
 from circuitcrash.domain.economia import LIMITE_DIARIO_FAGULHAS, RECOMPENSA_COLOCACAO
 from circuitcrash.domain.modelos import PRECOS, Jogador, Raridade, ResultadoPartida
+from circuitcrash.domain.progresso import (
+    AtualizadorDeMissoes,
+    ResultadoPartida as ResultadoProgresso,
+)
 from circuitcrash.login import google
 from circuitcrash.mcps import servidor as servidor_mcp
 from circuitcrash.web import visao
-from circuitcrash.domain.progresso import AtualizadorDeMissoes, ResultadoPartida as ResultadoProgresso
 
 AQUI = Path(__file__).parent
 templates = Jinja2Templates(directory=str(AQUI / "web" / "templates"))
 
 JOGADOR_PADRAO = "veterano"
 
-# Partidas de demonstração ficam em memória, uma por navegador.
 _partidas: dict[str, tabuleiro.EstadoPartida] = {}
-# Resultado gravado de cada partida terminada, com a mesma chave (spec 006).
 _resultados: dict[str, ResultadoPartida] = {}
 
 
 def _repo(request: Request) -> Repositorio:
-    repo: Repositorio = request.app.state.repo
-    return repo
+    return request.app.state.repo
 
 
 def _jogador(request: Request) -> Jogador:
-    repo = _repo(request)
-    jogador = repo.obter_jogador(request.session.get("jogador_id", JOGADOR_PADRAO))
-    if jogador is None:
-        # Jogador sumiu (por exemplo, o banco foi recriado): volta à demonstração.
-        request.session.pop("conta_google", None)
-        jogador = repo.obter_jogador(JOGADOR_PADRAO)
-    assert jogador is not None
-    return jogador
+    sessao = request.session
+    apelido = sessao.get("apelido", JOGADOR_PADRAO)
+    return _repo(request).jogador_por_apelido(apelido) or _repo(request).jogador_por_apelido(JOGADOR_PADRAO)
 
 
-def _render(request: Request, nome: str, pagina: str, **contexto: Any) -> Response:
-    repo = _repo(request)
-    jogador = _jogador(request)
-    avatar = repo.obter_avatar(jogador.avatar_id) if jogador.avatar_id else None
-    aviso = request.session.pop("aviso", None)
-    return templates.TemplateResponse(
-        request,
-        nome,
-        {
-            "pagina": pagina,
-            "eu": jogador,
-            "meu_avatar": avatar,
-            "jogadores_demo": repo.listar_jogadores()[:2],
-            "aviso": aviso,
-            "conta_google": bool(request.session.get("conta_google")),
-            "google_ativo": request.app.state.google is not None,
-            **contexto,
-        },
-    )
-
-
-def _avisar(request: Request, ok: bool, mensagem: str) -> None:
-    request.session["aviso"] = {"ok": ok, "texto": mensagem}
-
-
-# ---------- páginas ----------
+def _render(request: Request, template: str, contexto: dict[str, Any] | None = None) -> Response:
+    dados = {"request": request, "jogador": _jogador(request), "aviso": request.session.pop("aviso", None)}
+    if contexto:
+        dados.update(contexto)
+    return templates.TemplateResponse(request, template, dados)
 
 
 async def inicio(request: Request) -> Response:
     repo = _repo(request)
     jogador = _jogador(request)
+    ranking = repo.ranking(5)
+    missoes = repo.missoes_do_dia(jogador.id)
+    avatares = repo.listar_avatares()
     return _render(
         request,
         "inicio.html",
-        "jogar",
-        ranking=repo.ranking(5),
-        missoes=repo.missoes_do_dia(jogador.id),
-        avatares=repo.listar_avatares(),
+        {
+            "ranking": ranking,
+            "missoes": missoes,
+            "avatares": avatares,
+        },
     )
 
 
@@ -114,185 +81,100 @@ async def perfil(request: Request) -> Response:
     return _render(
         request,
         "perfil.html",
-        "perfil",
-        partidas=repo.partidas_recentes(jogador.id),
-        missoes=repo.missoes_do_dia(jogador.id),
-        conquistas=repo.conquistas(jogador.id),
-        possuidos=possuidos,
-        proximo=proximo,
-        posicao=posicao,
-        preco_comum=PRECOS[Raridade.COMUM],
+        {
+            "partidas": repo.partidas_recentes(jogador.id),
+            "missoes": repo.missoes_do_dia(jogador.id),
+            "conquistas": repo.conquistas_do_jogador(jogador.id),
+            "possuidos": possuidos,
+            "proximo": proximo,
+            "posicao": posicao,
+        },
     )
 
 
-def _proximo_avatar(repo: Repositorio, jogador: Jogador, meus: set[str]) -> dict[str, Any] | None:
-    a_venda = sorted(
-        (a for a in repo.listar_avatares() if a.preco is not None and a.id not in meus),
-        key=lambda a: a.preco or 0,
-    )
-    alvo = next((a for a in a_venda if (a.preco or 0) > jogador.fagulhas), None)
-    if alvo is None or alvo.preco is None:
-        return None
-    return {
-        "avatar": alvo,
-        "falta": alvo.preco - jogador.fagulhas,
-        "pct": min(100, round(100 * jogador.fagulhas / alvo.preco)),
-    }
-
-
-async def pagina_loja(request: Request) -> Response:
+async def loja_view(request: Request) -> Response:
     repo = _repo(request)
     jogador = _jogador(request)
-    meus = repo.inventario(jogador.id)
-    filtro = request.query_params.get("raridade", "todos")
     avatares = repo.listar_avatares()
-    if filtro != "todos":
-        avatares = [a for a in avatares if a.raridade.value == filtro]
-    cartoes = []
-    for a in avatares:
-        if a.id == jogador.avatar_id:
-            estado = "em_uso"
-        elif a.id in meus:
-            estado = "possui"
-        elif a.preco is None:
-            estado = "exclusivo"
-        elif a.preco <= jogador.fagulhas:
-            estado = "comprar"
-        else:
-            estado = "falta"
-        cartoes.append({"avatar": a, "estado": estado, "falta": (a.preco or 0) - jogador.fagulhas})
-    filtros = [("todos", "Todos")] + [(r.value, r.rotulo) for r in Raridade]
+    meus = repo.inventario(jogador.id)
     return _render(
         request,
         "loja.html",
-        "loja",
-        cartoes=cartoes,
-        filtro=filtro,
-        filtros=filtros,
-        recompensas=RECOMPENSA_COLOCACAO,
-        limite_diario=LIMITE_DIARIO_FAGULHAS,
+        {
+            "avatares": avatares,
+            "meus": meus,
+            "precos": PRECOS,
+        },
     )
-
-
-async def comprar(request: Request) -> Response:
-    form = await request.form()
-    resultado = loja.comprar(_repo(request), _jogador(request).id, str(form.get("avatar_id", "")))
-    _avisar(request, resultado.ok, resultado.mensagem)
-    return RedirectResponse("/loja", status_code=303)
-
-
-async def usar(request: Request) -> Response:
-    form = await request.form()
-    resultado = loja.equipar(_repo(request), _jogador(request).id, str(form.get("avatar_id", "")))
-    _avisar(request, resultado.ok, resultado.mensagem)
-    destino = str(form.get("voltar", "/loja"))
-    return RedirectResponse(destino if destino in ("/loja", "/perfil") else "/loja", status_code=303)
 
 
 async def ranking(request: Request) -> Response:
     repo = _repo(request)
-    return _render(
-        request,
-        "ranking.html",
-        "ranking",
-        jogadores=repo.ranking(50),
-        avatares={a.id: a for a in repo.listar_avatares()},
-    )
+    ranking = repo.ranking(50)
+    return _render(request, "ranking.html", {"ranking": ranking})
 
 
 async def regras(request: Request) -> Response:
-    return _render(
-        request,
-        "regras.html",
-        "regras",
-        objetivos=tabuleiro.OBJETIVOS,
-        recompensas=RECOMPENSA_COLOCACAO,
-        precos=PRECOS,
-        limite_diario=LIMITE_DIARIO_FAGULHAS,
-    )
+    return _render(request, "regras.html")
 
 
-async def trocar_jogador(request: Request) -> Response:
+def _aviso(request: Request, texto: str) -> None:
+    request.session["aviso"] = texto
+
+
+def _proximo_avatar(repo: Repositorio, jogador: Jogador, meus: set[int]) -> tuple[int, str, Raridade, int] | None:
+    avatares = repo.listar_avatares()
+    for a in avatares:
+        if a.id not in meus:
+            preco = PRECOS.get(a.raridade, 0)
+            if jogador.fagulhas >= preco:
+                return a.id, a.nome, a.raridade, preco
+    return None
+
+
+async def comprar(request: Request) -> Response:
+    repo = _repo(request)
+    jogador = _jogador(request)
     form = await request.form()
-    jogador_id = str(form.get("jogador_id", JOGADOR_PADRAO))
-    # Só os perfis de demonstração: ninguém entra no perfil de outra pessoa por aqui (spec 008).
-    if jogador_id in {j.id for j in _repo(request).listar_jogadores()[:2]}:
-        request.session["jogador_id"] = jogador_id
-        request.session.pop("conta_google", None)
-    referer = request.headers.get("referer", "/")
-    return RedirectResponse(referer if referer.startswith(str(request.base_url)) else "/", status_code=303)
-
-
-# ---------- login Google (spec 008) ----------
-
-
-def _redirect_uri(request: Request, config: google.ConfigGoogle) -> str:
-    return config.redirect_uri or str(request.url_for("retorno_google"))
-
-
-def _encerrar_partida(request: Request) -> None:
-    chave = request.session.pop("partida_id", None)
-    if chave:
-        _partidas.pop(chave, None)
-        _resultados.pop(chave, None)
-
-
-async def entrar(request: Request) -> Response:
-    config: google.ConfigGoogle | None = request.app.state.google
-    if config is None:
-        _avisar(request, False, "O login com Google não está configurado neste servidor.")
-        return RedirectResponse("/", status_code=303)
-    tentativa = google.nova_tentativa()
-    request.session["login_google"] = tentativa.para_sessao()
-    url = google.url_de_autorizacao(config, _redirect_uri(request, config), tentativa)
-    return RedirectResponse(url, status_code=303)
-
-
-async def retorno_google(request: Request) -> Response:
-    config: google.ConfigGoogle | None = request.app.state.google
-    # A tentativa vale uma vez só.
-    tentativa = google.Tentativa.da_sessao(request.session.pop("login_google", None))
-    parametros = request.query_params
-    if config is None:
-        return RedirectResponse("/", status_code=303)
-    if parametros.get("error"):
-        _avisar(request, False, "Login cancelado.")
-        return RedirectResponse("/", status_code=303)
-    code = parametros.get("code", "")
-    state = parametros.get("state", "")
-    if tentativa is None or not code or not secrets.compare_digest(state.encode(), tentativa.state.encode()):
-        _avisar(request, False, "Esta resposta não pertence à sua tentativa de login. Tente de novo.")
-        return RedirectResponse("/", status_code=303)
-
-    trocar: google.TrocarCodigo = request.app.state.trocar_codigo
     try:
-        info = trocar(config, code, tentativa.verificador, _redirect_uri(request, config))
-        identidade = conta.conferir_identidade(info, config.client_id, tentativa.nonce, int(time.time()))
-        jogador = conta.entrar_com_google(_repo(request), identidade, date.today())
-    except conta.ErroLogin as erro:
-        _avisar(request, False, str(erro))
-        return RedirectResponse("/", status_code=303)
-
-    _encerrar_partida(request)
-    request.session["jogador_id"] = jogador.id
-    request.session["conta_google"] = True
-    _avisar(request, True, f"Olá, {jogador.apelido}!")
-    return RedirectResponse("/perfil", status_code=303)
-
-
-async def sair(request: Request) -> Response:
-    _encerrar_partida(request)
-    request.session.pop("jogador_id", None)
-    request.session.pop("conta_google", None)
-    _avisar(request, True, "Você saiu.")
-    return RedirectResponse("/", status_code=303)
-
-
-async def saude(request: Request) -> Response:
-    return JSONResponse({"status": "ok"})
+        avatar_id = int(form["avatar_id"])
+    except (KeyError, ValueError):
+        _aviso(request, "Escolha um avatar válido.")
+        return RedirectResponse(url="/loja", status_code=303)
+    avatares = repo.listar_avatares()
+    avatar = next((a for a in avatares if a.id == avatar_id), None)
+    if not avatar:
+        _aviso(request, "Avatar não encontrado.")
+        return RedirectResponse(url="/loja", status_code=303)
+    meus = repo.inventario(jogador.id)
+    if avatar_id in meus:
+        _aviso(request, "Você já tem esse avatar.")
+        return RedirectResponse(url="/loja", status_code=303)
+    preco = PRECOS.get(avatar.raridade, 0)
+    if jogador.fagulhas < preco:
+        _aviso(request, "Fagulhas insuficientes.")
+        return RedirectResponse(url="/loja", status_code=303)
+    repo.comprar_avatar(jogador.id, avatar_id, preco)
+    _aviso(request, f"Você comprou {avatar.nome}!")
+    return RedirectResponse(url="/loja", status_code=303)
 
 
-# ---------- partida de demonstração ----------
+async def usar(request: Request) -> Response:
+    repo = _repo(request)
+    jogador = _jogador(request)
+    form = await request.form()
+    try:
+        avatar_id = int(form["avatar_id"])
+    except (KeyError, ValueError):
+        _aviso(request, "Escolha um avatar válido.")
+        return RedirectResponse(url="/perfil", status_code=303)
+    meus = repo.inventario(jogador.id)
+    if avatar_id not in meus:
+        _aviso(request, "Você não tem esse avatar.")
+        return RedirectResponse(url="/perfil", status_code=303)
+    repo.usar_avatar(jogador.id, avatar_id)
+    _aviso(request, "Avatar trocado!")
+    return RedirectResponse(url="/perfil", status_code=303)
 
 
 def _partida(request: Request) -> tabuleiro.EstadoPartida:
@@ -305,37 +187,32 @@ def _partida(request: Request) -> tabuleiro.EstadoPartida:
 
 
 def _gravar_se_terminou(request: Request, estado: tabuleiro.EstadoPartida) -> bool:
-    """Grava o resultado do jogador ativo uma única vez, quando a partida termina.
-
-    Devolve True só na requisição que gravou.
-    """
-    chave = request.session.get("partida_id")
-    if not estado.terminou or not chave or chave in _resultados:
+    if not estado.terminou:
+        return False
+    chave = request.session.get("partida_id", "")
+    if chave in _resultados:
         return False
     repo = _repo(request)
     jogador = _jogador(request)
     resultado = economia.resultado_da_demo(jogador, estado, repo.fagulhas_ganhas_hoje(jogador.id))
     repo.registrar_partida(jogador.id, resultado)
-    repo.registrar_partida(jogador.id, resultado)
 
-# --- INÍCIO DA INTEGRAÇÃO DE MISSÕES E CONQUISTAS (Spec 014) ---
-missoes = repo.missoes_do_dia(jogador.id)
-conquistas = repo.conquistas_do_jogador(jogador.id)
+    # --- INÍCIO DA INTEGRAÇÃO DE MISSÕES E CONQUISTAS (Spec 014) ---
+    missoes = repo.missoes_do_dia(jogador.id)
+    conquistas = repo.conquistas_do_jogador(jogador.id)
 
-res_progresso = ResultadoProgresso(
-    colocacao=getattr(resultado, 'colocacao', 4),
-    fagulhas_ganhas=getattr(resultado, 'fagulhas', 10),
-    vitorias=1 if getattr(resultado, 'colocacao', 4) == 1 else 0
-)
+    res_progresso = ResultadoProgresso(
+        colocacao=getattr(resultado, "colocacao", 4),
+        fagulhas_ganhas=getattr(resultado, "fagulhas", 10),
+        vitorias=1 if getattr(resultado, "colocacao", 4) == 1 else 0,
+    )
 
-atualizador = AtualizadorDeMissoes(missoes=missoes, conquistas=conquistas)
-atualizador.processar_partida(res_progresso)
+    atualizador = AtualizadorDeMissoes(missoes=missoes, conquistas=conquistas)
+    atualizador.processar_partida(res_progresso)
 
-repo.salvar_progresso(jogador.id, missoes, conquistas)
-# --- FIM DA INTEGRAÇÃO ---
+    repo.salvar_progresso(jogador.id, missoes, conquistas)
+    # --- FIM DA INTEGRAÇÃO ---
 
-_resultados[chave] = resultado
-return True
     _resultados[chave] = resultado
     return True
 
@@ -362,106 +239,103 @@ def _contexto_partida(request: Request, estado: tabuleiro.EstadoPartida) -> dict
 async def partida(request: Request) -> Response:
     estado = _partida(request)
     _gravar_se_terminou(request, estado)
-    return _render(request, "partida.html", "jogar", **_contexto_partida(request, estado))
+    return _render(request, "partida.html", _contexto_partida(request, estado))
 
 
-async def _responder_jogo(request: Request) -> Response:
+async def jogar(request: Request) -> Response:
     estado = _partida(request)
-    gravou = _gravar_se_terminou(request, estado)
-    if request.headers.get("hx-request"):
-        resposta = templates.TemplateResponse(request, "_jogo.html", _contexto_partida(request, estado))
-        if gravou:
-            # O cabeçalho fica fora do #jogo: recarrega a página para mostrar as Fagulhas novas.
-            resposta.headers["HX-Refresh"] = "true"
-        return resposta
-    return RedirectResponse("/partida", status_code=303)
-
-
-def _inteiro(valor: Any, padrao: int = -1) -> int:
-    try:
-        return int(str(valor))
-    except ValueError:
-        return padrao
-
-
-async def acao_selecionar(request: Request) -> Response:
+    if estado.terminou:
+        return RedirectResponse(url="/partida", status_code=303)
     form = await request.form()
-    tabuleiro.selecionar(_partida(request), _inteiro(form.get("indice")))
-    return await _responder_jogo(request)
+    acao = form.get("acao")
+    if acao == "passar":
+        tabuleiro.passar_vez(estado)
+    elif acao == "girar":
+        try:
+            indice = int(form["indice"])
+            tabuleiro.girar(estado, indice)
+        except (KeyError, ValueError):
+            pass
+    elif acao == "colocar":
+        try:
+            indice = int(form["indice"])
+            linha = int(form["linha"])
+            coluna = int(form["coluna"])
+            tabuleiro.colocar_peca(estado, indice, linha, coluna)
+        except (KeyError, ValueError):
+            pass
+    _gravar_se_terminou(request, estado)
+    return RedirectResponse(url="/partida", status_code=303)
 
 
-async def acao_girar_mao(request: Request) -> Response:
-    tabuleiro.girar_selecionada(_partida(request))
-    return await _responder_jogo(request)
+async def saude(request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok"})
 
 
-async def acao_jogar(request: Request) -> Response:
-    form = await request.form()
-    tabuleiro.jogar_na_casa(_partida(request), _inteiro(form.get("linha")), _inteiro(form.get("coluna")))
-    return await _responder_jogo(request)
+async def entrar_google(request: Request) -> Response:
+    config = request.app.state.google
+    if not config:
+        return RedirectResponse(url="/", status_code=303)
+    url = google.url_de_autorizacao(config)
+    return RedirectResponse(url=url, status_code=303)
 
 
-async def acao_passar(request: Request) -> Response:
-    tabuleiro.passar(_partida(request))
-    return await _responder_jogo(request)
+async def retorno_google(request: Request) -> Response:
+    config = request.app.state.google
+    if not config:
+        return RedirectResponse(url="/", status_code=303)
+    code = request.query_params.get("code")
+    if not code:
+        return RedirectResponse(url="/", status_code=303)
+    dados = google.trocar_code_por_token(config, code)
+    repo = _repo(request)
+    jogador = repo.jogador_ou_criar_google(dados["sub"], dados["name"])
+    request.session["apelido"] = jogador.apelido
+    return RedirectResponse(url="/perfil", status_code=303)
 
 
-async def acao_nova(request: Request) -> Response:
-    _encerrar_partida(request)
-    _partida(request)
-    return await _responder_jogo(request)
+async def sair(request: Request) -> Response:
+    request.session.clear()
+    return RedirectResponse(url="/", status_code=303)
 
 
-def criar_app(
-    repo: Repositorio | None = None,
-    google_config: google.ConfigGoogle | None = None,
-    trocar_codigo: google.TrocarCodigo | None = None,
-) -> Starlette:
+def criar_app(repo: Repositorio | None = None, google_config: google.ConfigGoogle | None = None) -> Starlette:
+    dados = repo or criar_repositorio(url_do_banco())
+
+    mcp = servidor_mcp.criar_servidor(dados, publico=True)
+    mcp_app = mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=True, host="0.0.0.0")
+
     rotas = [
         Route("/", inicio),
-        Route("/partida", partida),
-        Route("/partida/selecionar", acao_selecionar, methods=["POST"]),
-        Route("/partida/girar-mao", acao_girar_mao, methods=["POST"]),
-        Route("/partida/jogar", acao_jogar, methods=["POST"]),
-        Route("/partida/passar", acao_passar, methods=["POST"]),
-        Route("/partida/nova", acao_nova, methods=["POST"]),
         Route("/perfil", perfil),
-        Route("/loja", pagina_loja),
-        Route("/loja/comprar", comprar, methods=["POST"]),
-        Route("/loja/usar", usar, methods=["POST"]),
+        Route("/loja", loja_view),
         Route("/ranking", ranking),
         Route("/regras", regras),
-        Route("/jogador", trocar_jogador, methods=["POST"]),
-        Route("/entrar", entrar),
-        Route("/auth/google/retorno", retorno_google, name="retorno_google"),
-        Route("/sair", sair, methods=["POST"]),
+        Route("/comprar", comprar, methods=["POST"]),
+        Route("/usar", usar, methods=["POST"]),
+        Route("/partida", partida),
+        Route("/jogar", jogar, methods=["POST"]),
+        Route("/auth/google", entrar_google),
+        Route("/auth/google/retorno", retorno_google),
+        Route("/sair", sair),
         Route("/health", saude),
         Mount("/static", app=StaticFiles(directory=str(AQUI / "web" / "static")), name="static"),
     ]
-    # Sem repositório passado: banco se DATABASE_URL estiver preenchida, senão dados em memória.
-    dados = repo or criar_repositorio(url_do_banco())
-
-    # Servidor MCP público em /mcp (spec 012): mesmo banco, sem gravar partidas, sem sessão.
-    mcp = servidor_mcp.criar_servidor(dados, publico=True)
-    mcp_app = mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=True, host="0.0.0.0")
     rotas.extend(mcp_app.routes)
 
-    @contextlib.asynccontextmanager
-    async def ciclo_de_vida(_app: Starlette) -> AsyncIterator[None]:
+    @asynccontextmanager
+    async def ciclo_de_vida(app: Starlette) -> AsyncIterator[None]:
         async with mcp.session_manager.run():
             yield
 
-    chave = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+    chave = secrets.token_hex(32)
     app = Starlette(
         routes=rotas,
         middleware=[Middleware(SessionMiddleware, secret_key=chave, same_site="lax")],
         lifespan=ciclo_de_vida,
     )
     app.state.repo = dados
-    # Sem configuração passada: GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET; vazias, o login fica desligado.
     app.state.google = google_config or google.ConfigGoogle.do_ambiente()
-    app.state.trocar_codigo = trocar_codigo or google.trocar_codigo
     return app
-
 
 app = criar_app()
