@@ -340,4 +340,5 @@ def criar_app(repo: Repositorio | None = None, google_config: google.ConfigGoogl
     app.state.google = google_config or google.ConfigGoogle.do_ambiente()
     return app
 
+
 app = criar_app()

@@ -275,8 +275,6 @@ class RepositorioSQL:
                 setattr(linha, campo, getattr(jogador, campo))
             s.add(linha)
 
-
-
     def salvar_progresso(
         self,
         jogador_id: str,
@@ -301,9 +299,7 @@ class RepositorioSQL:
                     linha.progresso = missao.progresso_atual
 
             for conquista in conquistas:
-                linha = s.get(
-                    TabelaProgressoConquista, (jogador_id, conquista.id)
-                )
+                linha = s.get(TabelaProgressoConquista, (jogador_id, conquista.id))
                 if linha is None:
                     s.add(
                         TabelaProgressoConquista(
@@ -313,4 +309,4 @@ class RepositorioSQL:
                         )
                     )
                 else:
-                    linha.progresso = conquista.progresso_atual            
+                    linha.progresso = conquista.progresso_atual

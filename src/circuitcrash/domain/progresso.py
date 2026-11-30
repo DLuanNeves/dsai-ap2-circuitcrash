@@ -34,10 +34,7 @@ class AtualizadorDeMissoes:
 
             if missao.tipo == TipoMissao.JOGAR_PARTIDAS.value:
                 missao.avancar(1)
-            elif (
-                missao.tipo == TipoMissao.VENCER_PARTIDAS.value
-                and resultado.vitorias > 0
-            ):
+            elif missao.tipo == TipoMissao.VENCER_PARTIDAS.value and resultado.vitorias > 0:
                 missao.avancar(resultado.vitorias)
             elif missao.tipo == TipoMissao.GANHAR_FAGULHAS.value:
                 missao.avancar(resultado.fagulhas_ganhas)
